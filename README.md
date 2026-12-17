@@ -2,7 +2,7 @@
 
 Dashboard over ~300K restaurant line items (110,478 orders, 6 outlets, Jun 2025 – Jun 2026).
 
-**Live app:** `<ADD DEPLOYED URL>` · **Repo:** `<ADD GITHUB URL>`
+**Live app:** https://burger-town-dashboard.onrender.com · **Repo:** https://github.com/Eshwarkota47/Burger_town
 
 ## Features
 - KPIs: revenue, orders, average order value, items per order, units, total records (all respond to filters)

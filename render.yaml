@@ -1,0 +1,6 @@
+services:
+  - type: web
+    name: burger-town-dashboard
+    runtime: docker
+    plan: free
+    healthCheckPath: /api/meta

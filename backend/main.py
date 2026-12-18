@@ -314,7 +314,7 @@ def health():
 
 
 @app.get("/api/meta")
-def meta(_: dict = Depends(require_user)):
+def meta():
     return meta_cached()
 
 

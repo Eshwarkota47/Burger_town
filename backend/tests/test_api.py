@@ -70,10 +70,12 @@ def _login(client: TestClient, email: str, password: str) -> str:
 
 def test_health_and_unauthenticated_protection(client):
     assert client.get("/api/health").json() == {"status": "ok"}
-    assert client.get("/api/meta").status_code == 401
+    assert client.get("/api/meta").status_code == 200
     assert client.get("/api/dashboard").status_code == 401
     assert client.get("/api/export").status_code == 401
+    assert client.get("/api/export.csv").status_code == 401
     assert client.get("/api/presets").status_code == 401
+    assert client.get("/api/auth/me").status_code == 401
 
 
 def test_register_login_logout_and_me(client):

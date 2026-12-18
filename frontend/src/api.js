@@ -1,7 +1,41 @@
 let authToken = null;
+const DASHBOARD_CACHE_LIMIT = 64;
+const dashboardCache = new Map();
+let metaCache = null;
 
 export function setAuthToken(token) {
   authToken = token || null;
+}
+
+export function getCachedDashboard(key) {
+  if (!dashboardCache.has(key)) return null;
+  const val = dashboardCache.get(key);
+  // Refresh LRU order
+  dashboardCache.delete(key);
+  dashboardCache.set(key, val);
+  return val;
+}
+
+export function setCachedDashboard(key, val) {
+  if (dashboardCache.has(key)) dashboardCache.delete(key);
+  dashboardCache.set(key, val);
+  while (dashboardCache.size > DASHBOARD_CACHE_LIMIT) {
+    const oldest = dashboardCache.keys().next().value;
+    dashboardCache.delete(oldest);
+  }
+}
+
+export function getCachedMeta() {
+  return metaCache;
+}
+
+export function setCachedMeta(val) {
+  metaCache = val;
+}
+
+export function clearClientCache() {
+  dashboardCache.clear();
+  metaCache = null;
 }
 
 export async function apiFetch(url, options = {}) {

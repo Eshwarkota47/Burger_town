@@ -213,3 +213,37 @@ def test_exports_csv_json_xlsx(client):
     # Invalid column rejected
     bad_col = client.get("/api/export?scope=lines&format=csv&columns=nonexistent", headers=hdr)
     assert bad_col.status_code == 422
+
+
+def test_caching_etag_and_cache_endpoints(client):
+    tok = _login(client, "analyst@burgertown.in", "FreshNumbers!2026")
+    hdr = {"Authorization": f"Bearer {tok}"}
+
+    # First call for a new filter slice -> MISS
+    r1 = client.get("/api/dashboard?outlet=Indiranagar&grain=month", headers=hdr)
+    assert r1.status_code == 200
+    assert r1.headers["x-cache"] == "MISS"
+    etag = r1.headers["etag"]
+
+    # Second identical call -> HIT and conditional ETag -> 304
+    r2 = client.get("/api/dashboard?outlet=Indiranagar&grain=month", headers=hdr)
+    assert r2.status_code == 200
+    assert r2.headers["x-cache"] == "HIT"
+
+    r3 = client.get("/api/dashboard?outlet=Indiranagar&grain=month", headers={**hdr, "If-None-Match": etag})
+    assert r3.status_code == 304
+
+    # Switching grain reuses core stats cache while computing only trend
+    r4 = client.get("/api/dashboard?outlet=Indiranagar&grain=day", headers=hdr)
+    assert r4.status_code == 200
+    assert r4.headers["x-cache"] == "MISS"  # trend was a miss; core was a hit
+
+    stats = client.get("/api/cache/stats", headers=hdr)
+    assert stats.status_code == 200
+    core_stats = next(c for c in stats.json()["caches"] if c["name"] == "dashboard_core")
+    assert core_stats["hits"] >= 3
+
+    # Cache clear requires admin
+    assert client.post("/api/cache/clear", headers=hdr).status_code == 403
+    admin_tok = _login(client, "admin@burgertown.in", "BurgerAdmin!2026")
+    assert client.post("/api/cache/clear", headers={"Authorization": f"Bearer {admin_tok}"}).status_code == 200

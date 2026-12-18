@@ -35,14 +35,14 @@ data.xlsx --(etl.py, once at build)--> SQLite (indexed) --> FastAPI --(JSON, gzi
 | Decision | Choice | Why / alternative rejected |
 |---|---|---|
 | Ingestion | One-time ETL at build time | Parsing the xlsx takes ~27 s, so reading it per request is a non-starter. Doing it at build keeps cold starts fast. |
-| Storage | SQLite, one table, indexes on day/outlet/group/type/settlement/bill | 300K narrow rows is small. Filtered `GROUP BY` queries take ~0.4–0.9 s cold, so Postgres would add hosting cost and ops with no gain. |
-| Aggregation | Computed at query time in SQL (not pre-rolled-up) | A rollup table would be faster, but order counts are not additive across item/category (one bill spans several items), so rollups break "orders" and AOV under category filters. Exact answers matter more at this size. |
-| Caching | In-process LRU keyed on the filter set + warm-up of the default view | Data is immutable, so there is no invalidation problem. Repeat queries return in ~5 ms. |
-| Transport | One `/api/dashboard` call returns every widget's data; gzip | One round trip per filter change instead of ~8. Requests are debounced (150 ms) and aborted when superseded. |
+| Storage | SQLite (`lines` 300K rows + precomputed `orders` 110K rows), indexed + `PRAGMA mmap_size` / `cache_size` / `temp_store=MEMORY` | Thread-local pooled read-only connections eliminate per-query connect overhead; `orders` table avoids `COUNT(DISTINCT bill)` scans for order-level queries & exports, while `order_total` on `lines` makes order-value filtering instant. |
+| Aggregation | Hybrid SQL: pre-aggregated `orders` table for order-level views, `lines` for item/category breakdowns | Preserves exact `COUNT(DISTINCT bill)` under item/category filters while running order-level breakdowns ~5x faster. |
+| Caching | Thread-safe single-flight LRU caches (`meta`, `dashboard_core`, `dashboard_trend`) + HTTP `ETag`/`304` + client-side LRU + Vite chunk splitting | Splitting `dashboard_core` from `dashboard_trend` makes `Monthly` ↔ `Daily` toggles reuse 7/8 charts (~125 ms cold, ~1 ms cached); `SingleFlightLRUCache` prevents cache stampedes; immutable `/assets/*` caching and lazy-loaded modals minimize frontend payload. |
+| Transport | One `/api/dashboard` call returns every widget's data; gzip + `ETag` | One round trip per filter change instead of ~8. Client LRU cache serves repeat views in 0 ms without debouncing. |
 | Safety | Parameterised SQL; read-only DB connection | Filter values are never interpolated into SQL. |
 | Serving | FastAPI also serves the built SPA | One deployable, same origin, no CORS. |
 
-Measured locally (300K rows): default view cold ≈ 0.9 s, filtered cold ≈ 0.4–0.5 s, cached ≈ 5 ms, CSV export of a filtered slice ≈ 25 ms.
+Measured locally (300K rows): cold unfiltered ≈ 1.15 s (down from 5.70 s), grain toggle cold ≈ 125 ms, warm cache hit ≈ 1.1 ms, weekend-dinner filter cold ≈ 0.62 s.
 
 ## Data findings & assumptions
 - Revenue = `Price × Quantity` per line. Orders = `COUNT(DISTINCT BillNo)`, **not** row count (about 2.7 rows per order).

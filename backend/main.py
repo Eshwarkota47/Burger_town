@@ -1,26 +1,30 @@
 import csv
+import hashlib
 import io
 import json
 import os
 import sqlite3
 import tempfile
+import threading
+import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from functools import lru_cache
 from typing import Optional
 
-from fastapi import Depends, FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from starlette.background import BackgroundTask
 
 try:
-    from backend.auth import auth_router, init_auth_db, require_export_role, require_user
+    from backend.auth import auth_router, init_auth_db, require_admin, require_export_role, require_user
+    from backend.cache import SingleFlightLRUCache
 except ImportError:
-    from auth import auth_router, init_auth_db, require_export_role, require_user
+    from auth import auth_router, init_auth_db, require_admin, require_export_role, require_user
+    from cache import SingleFlightLRUCache
 
 HERE = os.path.dirname(__file__)
 DIST = os.path.join(HERE, "..", "frontend", "dist")
@@ -43,7 +47,7 @@ LINE_COLUMNS = {
 }
 DEFAULT_LINE_COLS = ["bill", "outlet", "ts", "grp", "item", "order_type", "settlement", "price", "qty", "revenue"]
 
-ORDER_COLUMNS = {
+ORDER_COLUMNS_GROUPED = {
     "bill": ("bill", "BillNo"),
     "outlet": ("MIN(outlet)", "Outlet"),
     "ts": ("MIN(ts)", "Order_Datetime"),
@@ -56,26 +60,122 @@ ORDER_COLUMNS = {
     "order_revenue": ("SUM(revenue)", "Order_Revenue"),
     "items_summary": ("GROUP_CONCAT(item || ' x' || qty, '; ')", "Items_Summary"),
 }
+
+ORDER_COLUMNS_PREAGG = {
+    "bill": ("bill", "BillNo"),
+    "outlet": ("outlet", "Outlet"),
+    "ts": ("ts", "Order_Datetime"),
+    "day": ("day", "Date"),
+    "hour": ("hour", "Hour"),
+    "order_type": ("order_type", "Order_Type"),
+    "settlement": ("settlement", "Settlement"),
+    "line_items": ("line_items", "Line_Items"),
+    "total_units": ("total_units", "Total_Units"),
+    "order_revenue": ("order_revenue", "Order_Revenue"),
+    "items_summary": ("items_summary", "Items_Summary"),
+}
 DEFAULT_ORDER_COLS = ["bill", "outlet", "ts", "order_type", "settlement", "line_items", "total_units", "order_revenue", "items_summary"]
+
+_thread_local = threading.local()
+_meta_cache = SingleFlightLRUCache("meta", maxsize=4)
+_core_cache = SingleFlightLRUCache("dashboard_core", maxsize=512)
+_trend_cache = SingleFlightLRUCache("dashboard_trend", maxsize=512)
+_schema_lock = threading.Lock()
+_schema_info: dict[tuple[str, int], dict] = {}
 
 
 def db_path() -> str:
     return os.environ.get("DATA_DB_PATH", os.path.join(HERE, "data.db"))
 
 
-def query(sql: str, args: tuple = ()) -> list[dict]:
-    con = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True)
-    con.row_factory = sqlite3.Row
+def _db_version() -> tuple[str, int]:
+    path = db_path()
     try:
-        return [dict(r) for r in con.execute(sql, args)]
-    finally:
-        con.close()
+        st = os.stat(path)
+        return path, int(st.st_mtime_ns) ^ int(st.st_size)
+    except OSError:
+        return path, 0
+
+
+def _open_ro_conn(path: str) -> sqlite3.Connection:
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA temp_store = MEMORY")
+    con.execute("PRAGMA mmap_size = 268435456")
+    con.execute("PRAGMA cache_size = -64000")
+    return con
+
+
+def get_ro_conn() -> sqlite3.Connection:
+    """Return a thread-local read-only SQLite connection tuned for analytics reads."""
+    path, ver = _db_version()
+    cached = getattr(_thread_local, "conn_entry", None)
+    if cached is not None:
+        c_path, c_ver, con = cached
+        if c_path == path and c_ver == ver:
+            return con
+        try:
+            con.close()
+        except sqlite3.Error:
+            pass
+    con = _open_ro_conn(path)
+    _thread_local.conn_entry = (path, ver, con)
+    return con
+
+
+def _schema_caps() -> dict:
+    key = _db_version()
+    with _schema_lock:
+        caps = _schema_info.get(key)
+        if caps is not None:
+            return caps
+    con = get_ro_conn()
+    has_orders = bool(
+        con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='orders'").fetchone()
+    )
+    cols = {r["name"] for r in con.execute("PRAGMA table_info(lines)").fetchall()}
+    caps = {"has_orders": has_orders, "has_order_total": "order_total" in cols}
+    with _schema_lock:
+        _schema_info.clear()
+        _schema_info[key] = caps
+    return caps
+
+
+def query(sql: str, args: tuple = ()) -> list[dict]:
+    con = get_ro_conn()
+    return [dict(r) for r in con.execute(sql, args)]
 
 
 def _parse_csv_list(val: Optional[str]) -> list[str]:
     if not val:
         return []
     return [part.strip() for part in val.split(",") if part.strip()]
+
+
+def _has_line_only_filters(
+    grp: Optional[str],
+    item: Optional[str],
+    min_price: Optional[float],
+    max_price: Optional[float],
+    min_qty: Optional[int],
+    max_qty: Optional[int],
+    min_revenue: Optional[float],
+    max_revenue: Optional[float],
+    exclude_free: bool,
+    q: Optional[str],
+) -> bool:
+    return any([
+        bool(_parse_csv_list(grp)),
+        bool(_parse_csv_list(item)),
+        min_price is not None,
+        max_price is not None,
+        min_qty is not None,
+        max_qty is not None,
+        min_revenue is not None,
+        max_revenue is not None,
+        bool(exclude_free),
+        bool(q and q.strip()),
+    ])
 
 
 def build_where(
@@ -99,8 +199,10 @@ def build_where(
     q: Optional[str] = None,
     min_order_total: Optional[float] = None,
     max_order_total: Optional[float] = None,
+    *,
+    for_orders_table: bool = False,
 ) -> tuple[str, tuple]:
-    """Build a parameterised SQL WHERE clause across basic and advanced filters."""
+    """Build a parameterised SQL WHERE clause for either `lines` or precomputed `orders`."""
     w: list[str] = ["1=1"]
     a: list = []
 
@@ -111,13 +213,12 @@ def build_where(
         w.append("day <= ?")
         a.append(end)
 
-    for col, val in (
-        ("outlet", outlet),
-        ("grp", grp),
-        ("order_type", order_type),
-        ("settlement", settlement),
-        ("item", item),
-    ):
+    col_pairs = (
+        (("outlet", outlet), ("order_type", order_type), ("settlement", settlement))
+        if for_orders_table
+        else (("outlet", outlet), ("grp", grp), ("order_type", order_type), ("settlement", settlement), ("item", item))
+    )
+    for col, val in col_pairs:
         vals = _parse_csv_list(val)
         if vals:
             w.append(f"{col} IN ({','.join('?' * len(vals))})")
@@ -142,6 +243,15 @@ def build_where(
     if hour_end is not None:
         w.append("hour <= ?")
         a.append(hour_end)
+
+    if for_orders_table:
+        if min_order_total is not None:
+            w.append("order_revenue >= ?")
+            a.append(min_order_total)
+        if max_order_total is not None:
+            w.append("order_revenue <= ?")
+            a.append(max_order_total)
+        return " AND ".join(w), tuple(a)
 
     if exclude_free:
         w.append("price > 0")
@@ -177,22 +287,29 @@ def build_where(
             a.extend([like, like, like])
 
     if min_order_total is not None or max_order_total is not None:
-        having: list[str] = []
-        having_args: list = []
-        if min_order_total is not None:
-            having.append("SUM(revenue) >= ?")
-            having_args.append(min_order_total)
-        if max_order_total is not None:
-            having.append("SUM(revenue) <= ?")
-            having_args.append(max_order_total)
-        w.append(f"bill IN (SELECT bill FROM lines GROUP BY bill HAVING {' AND '.join(having)})")
-        a.extend(having_args)
+        if _schema_caps()["has_order_total"]:
+            if min_order_total is not None:
+                w.append("order_total >= ?")
+                a.append(min_order_total)
+            if max_order_total is not None:
+                w.append("order_total <= ?")
+                a.append(max_order_total)
+        else:
+            having: list[str] = []
+            having_args: list = []
+            if min_order_total is not None:
+                having.append("SUM(revenue) >= ?")
+                having_args.append(min_order_total)
+            if max_order_total is not None:
+                having.append("SUM(revenue) <= ?")
+                having_args.append(max_order_total)
+            w.append(f"bill IN (SELECT bill FROM lines GROUP BY bill HAVING {' AND '.join(having)})")
+            a.extend(having_args)
 
     return " AND ".join(w), tuple(a)
 
 
-@lru_cache(maxsize=1)
-def meta_cached() -> dict:
+def _compute_meta() -> dict:
     r = query(
         "SELECT MIN(day) mn, MAX(day) mx, COUNT(*) n, "
         "MIN(hour) min_hour, MAX(hour) max_hour, "
@@ -218,47 +335,100 @@ def meta_cached() -> dict:
     }
 
 
-@lru_cache(maxsize=256)
-def dashboard_cached(
-    start: Optional[str],
-    end: Optional[str],
-    outlet: Optional[str],
-    grp: Optional[str],
-    order_type: Optional[str],
-    settlement: Optional[str],
-    item: Optional[str],
-    dow: Optional[str],
-    hour_start: Optional[int],
-    hour_end: Optional[int],
-    min_price: Optional[float],
-    max_price: Optional[float],
-    min_qty: Optional[int],
-    max_qty: Optional[int],
-    min_revenue: Optional[float],
-    max_revenue: Optional[float],
-    exclude_free: bool,
-    q: Optional[str],
-    min_order_total: Optional[float],
-    max_order_total: Optional[float],
-    grain: str,
-) -> dict:
-    w, a = build_where(
+def meta_cached() -> dict:
+    val, _ = _meta_cache.get_or_compute(_db_version(), _compute_meta)
+    return val
+
+
+def _normalize_filter_key(
+    start, end, outlet, grp, order_type, settlement,
+    item, dow, hour_start, hour_end, min_price, max_price,
+    min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+    q, min_order_total, max_order_total,
+) -> tuple:
+    norm_list = lambda v: ",".join(sorted(_parse_csv_list(v))) if v else None
+    norm_dow = None
+    if dow:
+        nums = sorted({int(x) for x in _parse_csv_list(dow) if x.isdigit() and 0 <= int(x) <= 6})
+        norm_dow = ",".join(str(x) for x in nums) if nums else None
+    return (
+        _db_version(),
+        start or None,
+        end or None,
+        norm_list(outlet),
+        norm_list(grp),
+        norm_list(order_type),
+        norm_list(settlement),
+        norm_list(item),
+        norm_dow,
+        hour_start,
+        hour_end,
+        min_price,
+        max_price,
+        min_qty,
+        max_qty,
+        min_revenue,
+        max_revenue,
+        bool(exclude_free),
+        q.strip().lower() if q and q.strip() else None,
+        min_order_total,
+        max_order_total,
+    )
+
+
+def _compute_core_stats(args_tuple: tuple) -> dict:
+    (
         start, end, outlet, grp, order_type, settlement,
         item, dow, hour_start, hour_end, min_price, max_price,
         min_qty, max_qty, min_revenue, max_revenue, exclude_free,
         q, min_order_total, max_order_total,
+    ) = args_tuple
+
+    caps = _schema_caps()
+    use_orders = caps["has_orders"] and not _has_line_only_filters(
+        grp, item, min_price, max_price, min_qty, max_qty,
+        min_revenue, max_revenue, exclude_free, q,
     )
-    m = "COUNT(DISTINCT bill) orders, SUM(revenue) revenue, SUM(qty) units"
-    k = query(f"SELECT COUNT(*) records, {m} FROM lines WHERE {w}", a)[0]
+
+    w_lines, a_lines = build_where(
+        start, end, outlet, grp, order_type, settlement,
+        item, dow, hour_start, hour_end, min_price, max_price,
+        min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+        q, min_order_total, max_order_total,
+        for_orders_table=False,
+    )
+    m_lines = "COUNT(DISTINCT bill) orders, SUM(revenue) revenue, SUM(qty) units"
+    by_lines = lambda col, extra="": query(f"SELECT {col} name, {m_lines} FROM lines WHERE {w_lines} GROUP BY {col} {extra}", a_lines)
+
+    if use_orders:
+        w_ord, a_ord = build_where(
+            start, end, outlet, grp, order_type, settlement,
+            item, dow, hour_start, hour_end, min_price, max_price,
+            min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+            q, min_order_total, max_order_total,
+            for_orders_table=True,
+        )
+        m_ord = "COUNT(*) orders, SUM(order_revenue) revenue, SUM(total_units) units"
+        k = query(f"SELECT COALESCE(SUM(line_items), 0) records, {m_ord} FROM orders WHERE {w_ord}", a_ord)[0]
+        by_ord = lambda col, extra="": query(f"SELECT {col} name, {m_ord} FROM orders WHERE {w_ord} GROUP BY {col} {extra}", a_ord)
+        by_outlet = by_ord("outlet", "ORDER BY revenue DESC")
+        by_order_type = by_ord("order_type", "ORDER BY revenue DESC")
+        by_settlement = by_ord("settlement", "ORDER BY revenue DESC")
+        by_hour = by_ord("hour", "ORDER BY name")
+        dow_rows = query(f"SELECT dow, {m_ord} FROM orders WHERE {w_ord} GROUP BY dow ORDER BY dow", a_ord)
+    else:
+        k = query(f"SELECT COUNT(*) records, {m_lines} FROM lines WHERE {w_lines}", a_lines)[0]
+        by_outlet = by_lines("outlet", "ORDER BY revenue DESC")
+        by_order_type = by_lines("order_type", "ORDER BY revenue DESC")
+        by_settlement = by_lines("settlement", "ORDER BY revenue DESC")
+        by_hour = by_lines("hour", "ORDER BY name")
+        dow_rows = query(f"SELECT dow, {m_lines} FROM lines WHERE {w_lines} GROUP BY dow ORDER BY dow", a_lines)
+
     k["revenue"] = k["revenue"] or 0
     k["units"] = k["units"] or 0
     k["aov"] = k["revenue"] / k["orders"] if k["orders"] else 0
     k["items_per_order"] = (k["records"] / k["orders"]) if k["orders"] else 0
 
-    by = lambda col, extra="": query(f"SELECT {col} name, {m} FROM lines WHERE {w} GROUP BY {col} {extra}", a)
-    key = "substr(day,1,7)" if grain == "month" else "day"
-
-    dow_rows = query(f"SELECT dow, {m} FROM lines WHERE {w} GROUP BY dow ORDER BY dow", a)
     by_dow = [
         {
             "dow": r["dow"],
@@ -272,20 +442,105 @@ def dashboard_cached(
 
     return {
         "kpis": k,
-        "trend": by(key, "ORDER BY name"),
-        "by_outlet": by("outlet", "ORDER BY revenue DESC"),
-        "by_group": by("grp", "ORDER BY revenue DESC"),
-        "by_order_type": by("order_type", "ORDER BY revenue DESC"),
-        "by_settlement": by("settlement", "ORDER BY revenue DESC"),
-        "by_hour": by("hour", "ORDER BY name"),
+        "by_outlet": by_outlet,
+        "by_group": by_lines("grp", "ORDER BY revenue DESC"),
+        "by_order_type": by_order_type,
+        "by_settlement": by_settlement,
+        "by_hour": by_hour,
         "by_dow": by_dow,
-        "top_items": by("item", "ORDER BY revenue DESC LIMIT 10"),
+        "top_items": by_lines("item", "ORDER BY revenue DESC LIMIT 10"),
     }
 
 
+def _compute_trend(args_tuple: tuple, grain: str) -> list[dict]:
+    (
+        start, end, outlet, grp, order_type, settlement,
+        item, dow, hour_start, hour_end, min_price, max_price,
+        min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+        q, min_order_total, max_order_total,
+    ) = args_tuple
+
+    caps = _schema_caps()
+    use_orders = caps["has_orders"] and not _has_line_only_filters(
+        grp, item, min_price, max_price, min_qty, max_qty,
+        min_revenue, max_revenue, exclude_free, q,
+    )
+    key = "substr(day,1,7)" if grain == "month" else "day"
+
+    if use_orders:
+        w_ord, a_ord = build_where(
+            start, end, outlet, grp, order_type, settlement,
+            item, dow, hour_start, hour_end, min_price, max_price,
+            min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+            q, min_order_total, max_order_total,
+            for_orders_table=True,
+        )
+        m_ord = "COUNT(*) orders, SUM(order_revenue) revenue, SUM(total_units) units"
+        return query(f"SELECT {key} name, {m_ord} FROM orders WHERE {w_ord} GROUP BY {key} ORDER BY name", a_ord)
+
+    w_lines, a_lines = build_where(
+        start, end, outlet, grp, order_type, settlement,
+        item, dow, hour_start, hour_end, min_price, max_price,
+        min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+        q, min_order_total, max_order_total,
+        for_orders_table=False,
+    )
+    m_lines = "COUNT(DISTINCT bill) orders, SUM(revenue) revenue, SUM(qty) units"
+    return query(f"SELECT {key} name, {m_lines} FROM lines WHERE {w_lines} GROUP BY {key} ORDER BY name", a_lines)
+
+
+def get_dashboard_payload(
+    start=None, end=None, outlet=None, grp=None, order_type=None, settlement=None,
+    item=None, dow=None, hour_start=None, hour_end=None, min_price=None, max_price=None,
+    min_qty=None, max_qty=None, min_revenue=None, max_revenue=None, exclude_free=False,
+    q=None, min_order_total=None, max_order_total=None, grain="day",
+) -> tuple[dict, bool, float, str]:
+    t0 = time.perf_counter()
+    norm_grain = "month" if grain == "month" else "day"
+    cache_key = _normalize_filter_key(
+        start, end, outlet, grp, order_type, settlement,
+        item, dow, hour_start, hour_end, min_price, max_price,
+        min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+        q, min_order_total, max_order_total,
+    )
+    raw_args = (
+        start, end, outlet, grp, order_type, settlement,
+        item, dow, hour_start, hour_end, min_price, max_price,
+        min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+        q, min_order_total, max_order_total,
+    )
+    core, core_hit = _core_cache.get_or_compute(cache_key, lambda: _compute_core_stats(raw_args))
+    trend, trend_hit = _trend_cache.get_or_compute(
+        (cache_key, norm_grain), lambda: _compute_trend(raw_args, norm_grain)
+    )
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    digest = hashlib.sha256(repr((cache_key, norm_grain)).encode("utf-8")).hexdigest()[:16]
+    etag = f'W/"{digest}"'
+    payload = {**core, "trend": trend}
+    return payload, (core_hit and trend_hit), elapsed_ms, etag
+
+
+def dashboard_cached(
+    start=None, end=None, outlet=None, grp=None, order_type=None, settlement=None,
+    item=None, dow=None, hour_start=None, hour_end=None, min_price=None, max_price=None,
+    min_qty=None, max_qty=None, min_revenue=None, max_revenue=None, exclude_free=False,
+    q=None, min_order_total=None, max_order_total=None, grain="day",
+) -> dict:
+    payload, _, _, _ = get_dashboard_payload(
+        start, end, outlet, grp, order_type, settlement,
+        item, dow, hour_start, hour_end, min_price, max_price,
+        min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+        q, min_order_total, max_order_total, grain,
+    )
+    return payload
+
+
 def clear_caches() -> None:
-    meta_cached.cache_clear()
-    dashboard_cached.cache_clear()
+    _meta_cache.clear()
+    _core_cache.clear()
+    _trend_cache.clear()
+    with _schema_lock:
+        _schema_info.clear()
 
 
 @asynccontextmanager
@@ -294,12 +549,7 @@ async def lifespan(_: FastAPI):
     if os.path.exists(db_path()):
         meta_cached()
         for g in ("month", "day"):
-            dashboard_cached(
-                None, None, None, None, None, None,
-                None, None, None, None, None, None,
-                None, None, None, None, False, None,
-                None, None, g,
-            )
+            get_dashboard_payload(grain=g)
     yield
 
 
@@ -308,18 +558,54 @@ app.add_middleware(GZipMiddleware, minimum_size=500)
 app.include_router(auth_router)
 
 
+@app.middleware("http")
+async def static_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path.startswith("/assets/"):
+        response.headers.setdefault("Cache-Control", "public, max-age=31536000, immutable")
+    elif path == "/" or path == "/index.html":
+        response.headers.setdefault("Cache-Control", "no-cache")
+    return response
+
+
 @app.get("/api/health")
 def health():
     return {"status": "ok"}
 
 
 @app.get("/api/meta")
-def meta():
-    return meta_cached()
+def meta(request: Request):
+    data = meta_cached()
+    ver = _db_version()[1]
+    etag = f'W/"meta-{ver}"'
+    headers = {"ETag": etag, "Cache-Control": "public, max-age=300"}
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return JSONResponse(content=data, headers=headers)
+
+
+@app.get("/api/cache/stats")
+def cache_stats(_: dict = Depends(require_user)):
+    return {
+        "db_version": _db_version()[1],
+        "caches": [
+            _meta_cache.stats(),
+            _core_cache.stats(),
+            _trend_cache.stats(),
+        ],
+    }
+
+
+@app.post("/api/cache/clear")
+def cache_clear(_: dict = Depends(require_admin)):
+    clear_caches()
+    return {"ok": True}
 
 
 @app.get("/api/dashboard")
 def dashboard(
+    request: Request,
     _: dict = Depends(require_user),
     start: Optional[str] = None,
     end: Optional[str] = None,
@@ -343,13 +629,22 @@ def dashboard(
     max_order_total: Optional[float] = Query(None, ge=0),
     grain: str = "day",
 ):
-    return dashboard_cached(
+    payload, cache_hit, elapsed_ms, etag = get_dashboard_payload(
         start, end, outlet, grp, order_type, settlement,
         item, dow, hour_start, hour_end, min_price, max_price,
         min_qty, max_qty, min_revenue, max_revenue, exclude_free,
         q, min_order_total, max_order_total,
         "month" if grain == "month" else "day",
     )
+    headers = {
+        "ETag": etag,
+        "Cache-Control": "private, max-age=60",
+        "X-Cache": "HIT" if cache_hit else "MISS",
+        "X-Query-Ms": str(elapsed_ms),
+    }
+    if request.headers.get("if-none-match") == etag:
+        return Response(status_code=304, headers=headers)
+    return JSONResponse(content=payload, headers=headers)
 
 
 def _resolve_columns(columns: Optional[str], registry: dict, defaults: list[str]) -> list[str]:
@@ -372,14 +667,15 @@ def _filter_summary_rows(filters: dict) -> list[tuple[str, str]]:
 
 def _stream_csv(sql: str, args: tuple, headers: list[str], filename: str) -> StreamingResponse:
     def rows():
-        con = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True)
+        con = _open_ro_conn(db_path())
         try:
             cur = con.execute(sql, args)
+            cur.arraysize = 10000
             buf = io.StringIO()
             wr = csv.writer(buf)
             wr.writerow(headers)
             yield buf.getvalue()
-            while chunk := cur.fetchmany(5000):
+            while chunk := cur.fetchmany(10000):
                 buf.seek(0)
                 buf.truncate()
                 wr.writerows(chunk)
@@ -396,12 +692,13 @@ def _stream_csv(sql: str, args: tuple, headers: list[str], filename: str) -> Str
 
 def _stream_json_rows(sql: str, args: tuple, keys: list[str], filename: str) -> StreamingResponse:
     def rows():
-        con = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True)
+        con = _open_ro_conn(db_path())
         try:
             cur = con.execute(sql, args)
+            cur.arraysize = 10000
             yield "[\n"
             first = True
-            while chunk := cur.fetchmany(5000):
+            while chunk := cur.fetchmany(10000):
                 parts = []
                 for row in chunk:
                     obj = dict(zip(keys, row))
@@ -439,10 +736,11 @@ def _stream_xlsx_table(
 
     ws = wb.create_sheet(sheet_title)
     ws.append(headers)
-    con = sqlite3.connect(f"file:{db_path()}?mode=ro", uri=True)
+    con = _open_ro_conn(db_path())
     try:
         cur = con.execute(sql, args)
-        while chunk := cur.fetchmany(5000):
+        cur.arraysize = 10000
+        while chunk := cur.fetchmany(10000):
             for row in chunk:
                 ws.append(list(row))
     finally:
@@ -516,7 +814,6 @@ def _export_summary(data: dict, fmt: str, filters: dict, user: dict, stamp: str)
             headers={"Content-Disposition": f"attachment; filename=burger_town_summary_{stamp}.csv"},
         )
 
-    # xlsx summary workbook
     wb = Workbook()
     header_fill = PatternFill("solid", fgColor="27613D")
     header_font = Font(bold=True, color="FFFFFF")
@@ -630,21 +927,46 @@ def export_data(
         )
         return _export_summary(data, format, filters, user, stamp)
 
-    w, a = build_where(
-        start, end, outlet, grp, order_type, settlement,
-        item, dow, hour_start, hour_end, min_price, max_price,
-        min_qty, max_qty, min_revenue, max_revenue, exclude_free,
-        q, min_order_total, max_order_total,
-    )
-
     if scope == "orders":
-        cols = _resolve_columns(columns, ORDER_COLUMNS, DEFAULT_ORDER_COLS)
-        select_expr = ", ".join(ORDER_COLUMNS[c][0] for c in cols)
-        headers = [ORDER_COLUMNS[c][1] for c in cols]
-        sql = f"SELECT {select_expr} FROM lines WHERE {w} GROUP BY bill ORDER BY MIN(ts)"
+        caps = _schema_caps()
+        use_orders = caps["has_orders"] and not _has_line_only_filters(
+            grp, item, min_price, max_price, min_qty, max_qty,
+            min_revenue, max_revenue, exclude_free, q,
+        )
+        if use_orders:
+            w, a = build_where(
+                start, end, outlet, grp, order_type, settlement,
+                item, dow, hour_start, hour_end, min_price, max_price,
+                min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+                q, min_order_total, max_order_total,
+                for_orders_table=True,
+            )
+            cols = _resolve_columns(columns, ORDER_COLUMNS_PREAGG, DEFAULT_ORDER_COLS)
+            select_expr = ", ".join(ORDER_COLUMNS_PREAGG[c][0] for c in cols)
+            headers = [ORDER_COLUMNS_PREAGG[c][1] for c in cols]
+            sql = f"SELECT {select_expr} FROM orders WHERE {w} ORDER BY ts"
+        else:
+            w, a = build_where(
+                start, end, outlet, grp, order_type, settlement,
+                item, dow, hour_start, hour_end, min_price, max_price,
+                min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+                q, min_order_total, max_order_total,
+                for_orders_table=False,
+            )
+            cols = _resolve_columns(columns, ORDER_COLUMNS_GROUPED, DEFAULT_ORDER_COLS)
+            select_expr = ", ".join(ORDER_COLUMNS_GROUPED[c][0] for c in cols)
+            headers = [ORDER_COLUMNS_GROUPED[c][1] for c in cols]
+            sql = f"SELECT {select_expr} FROM lines WHERE {w} GROUP BY bill ORDER BY MIN(ts)"
         fname = f"burger_town_orders_{stamp}.{format}"
         sheet = "Orders"
     else:
+        w, a = build_where(
+            start, end, outlet, grp, order_type, settlement,
+            item, dow, hour_start, hour_end, min_price, max_price,
+            min_qty, max_qty, min_revenue, max_revenue, exclude_free,
+            q, min_order_total, max_order_total,
+            for_orders_table=False,
+        )
         cols = _resolve_columns(columns, LINE_COLUMNS, DEFAULT_LINE_COLS)
         select_expr = ", ".join(LINE_COLUMNS[c][0] for c in cols)
         headers = [LINE_COLUMNS[c][1] for c in cols]

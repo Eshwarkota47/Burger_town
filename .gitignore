@@ -1,5 +1,9 @@
 node_modules/
 frontend/dist/
 backend/data.db
+backend/users.db
+backend/.auth_secret
 __pycache__/
+.pytest_cache/
 .venv/
+

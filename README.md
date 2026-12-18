@@ -5,20 +5,25 @@ Dashboard over ~300K restaurant line items (110,478 orders, 6 outlets, Jun 2025 
 **Live app:** https://burger-town-dashboard.onrender.com · **Repo:** https://github.com/Eshwarkota47/Burger_town
 
 ## Features
-- KPIs: revenue, orders, average order value, items per order, units, total records (all respond to filters)
-- 7 charts: revenue trend (daily/monthly toggle), revenue by outlet, category share, orders by hour, order-type share, top 10 items, revenue by settlement
-- Filters: date range, outlet, category, order type, settlement (multi-select), reset
-- Bonus: CSV export of the *filtered* rows (streamed), responsive layout, dark mode, keyboard-focusable controls
+- **Authentication & RBAC**: Email/password sign-up & sign-in (PBKDF2-SHA256 + HS256 JWT via `HttpOnly` cookie and Bearer token), seeded demo accounts (`admin`, `analyst`, `viewer`), and Admin team role management
+- **KPIs & 8 Charts**: revenue, orders, average order value, items per order, units, total records; revenue trend (daily/monthly toggle), revenue by outlet, category share, orders by hour, order-type share, top 10 items, revenue by settlement, and revenue by day of week
+- **Advanced Filtering & Saved Views**: date range + quick presets (`7d`, `30d`, `90d`, latest full month), multi-select outlet / category / order type / settlement / menu items, day-of-week & daypart hour filters, search by item/category/bill #, price/quantity/order-total bounds, free-item exclusion toggle, and per-user saved filter presets
+- **Multi-Format Data Export**: filtered exports for **Line Items**, **Order Summary** (grouped per bill), or **Analytics Report** in **CSV** (streamed), **Excel (`.xlsx`)**, and **JSON** with custom column selection (Analyst & Admin roles)
 
 ## Run locally
 ```bash
 pip install -r backend/requirements.txt
-python etl.py data/data.xlsx                 # builds backend/data.db (~30 s, once)
+python etl.py data/data.xlsx                 # builds backend/data.db (~30–40 s, once)
 uvicorn backend.main:app --reload            # API on :8000
 
 cd frontend && npm install && npm run dev    # UI on :5173 (proxies /api to :8000)
 ```
 Production-style (single service): `cd frontend && npm run build`, then `uvicorn backend.main:app` serves the UI and API on :8000.
+
+Tests:
+```bash
+python -m pytest -v backend/tests/test_api.py
+```
 
 ## Deploy (Render)
 Push to GitHub → Render → New → Blueprint (uses `render.yaml`) → pick the repo. The `Dockerfile` builds the frontend, runs the ETL against `data/data.xlsx` and starts one web service. Railway/Fly work with the same Dockerfile.
@@ -52,4 +57,4 @@ Measured locally (300K rows): default view cold ≈ 0.9 s, filtered cold ≈ 0.4
 - In-process cache is per instance. With several instances I'd move it to Redis.
 - Free-tier hosts sleep when idle, so the first request can take 30–60 s to wake the app.
 - Beyond a few million rows I'd switch to Postgres or DuckDB with a pre-aggregated mart.
-- Not built: authentication, AI-generated insights, tests. Next up: pytest for the API and a "compare with previous period" KPI delta.
+- Not built: AI-generated insights, period-over-period KPI delta comparison. Next up: frontend component tests and a "compare with previous period" KPI delta.
